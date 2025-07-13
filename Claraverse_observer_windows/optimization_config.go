@@ -195,9 +195,6 @@ func serializeEventAdvanced(event WorkflowEvent, config AdvancedWorkflowConfig) 
 
 // Dual serialization for internal vs external use
 func serializeEventDual(event WorkflowEvent, config AdvancedWorkflowConfig) ([]byte, error) {
-	// Create internal representation (full data)
-	internalEvent := event
-
 	// Create external representation (filtered data)
 	externalEvent := event
 	if config.EnableNullValueFiltering {

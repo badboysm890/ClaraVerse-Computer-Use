@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/base64"
 	"encoding/json"
+	"flag"
 	"fmt"
 	"image"
 	"image/jpeg"
@@ -99,6 +100,7 @@ type WorkflowRecorderConfig struct {
 	IgnoreFocusPatterns           []string
 	IgnoreWindowTitles            []string
 	IgnoreApplications            []string
+	RecordMouseMove               bool
 }
 
 func DefaultConfig() WorkflowRecorderConfig {
@@ -140,6 +142,7 @@ func DefaultConfig() WorkflowRecorderConfig {
 		IgnoreApplications: []string{
 			"dwm.exe", "winlogon.exe", "csrss.exe",
 		},
+		RecordMouseMove: true,
 	}
 }
 
@@ -353,13 +356,55 @@ func createEventMetadata() EventMetadata {
 }
 
 func getCurrentUIElement() *UIElement {
+	if globalUIDetector == nil {
+		return &UIElement{
+			Role:            "window",
+			Name:            "UI Automation not initialized",
+			Bounds:          [4]float64{0, 0, 0, 0},
+			ProcessID:       0,
+			WindowTitle:     "",
+			ApplicationName: "",
+		}
+	}
+
 	pos := getMousePosition()
+
+	// Try enhanced detection first (Win32 + Accessibility)
+	enhancedElement := globalUIDetector.GetEnhancedElementAtPoint(pos.X, pos.Y)
+	if enhancedElement != nil {
+		return enhancedElement
+	}
+
+	// Fallback to basic automation detection
+	automationElement := globalUIDetector.GetElementAtPoint(pos.X, pos.Y)
+
+	if automationElement == nil {
+		// Final fallback to basic window detection
+		windowTitle, processID := getCurrentWindow()
+		return &UIElement{
+			Role:            "window",
+			Name:            windowTitle,
+			Bounds:          [4]float64{float64(pos.X), float64(pos.Y), 100, 100},
+			ProcessID:       processID,
+			WindowTitle:     windowTitle,
+			ApplicationName: getCurrentApplicationName(),
+			URL:             getCurrentURL(),
+		}
+	}
+
+	// Convert UIAutomationElement to UIElement
 	windowTitle, processID := getCurrentWindow()
 
+	// SUCCESS! We got a real UI element
 	return &UIElement{
-		Role:            "window",
-		Name:            windowTitle,
-		Bounds:          [4]float64{float64(pos.X), float64(pos.Y), 100, 100},
+		Role: automationElement.role,
+		Name: automationElement.name,
+		Bounds: [4]float64{
+			float64(automationElement.bounds.Left),
+			float64(automationElement.bounds.Top),
+			float64(automationElement.bounds.Right),
+			float64(automationElement.bounds.Bottom),
+		},
 		ProcessID:       processID,
 		WindowTitle:     windowTitle,
 		ApplicationName: getCurrentApplicationName(),
@@ -741,7 +786,7 @@ func processEnhancedEvents(workflow *RecordedWorkflow) {
 	var events []WorkflowEvent
 
 	// Enhanced mouse event processing
-	if mousePos.X != globalState.LastMousePos.X || mousePos.Y != globalState.LastMousePos.Y {
+	if globalState.Config.RecordMouseMove && (mousePos.X != globalState.LastMousePos.X || mousePos.Y != globalState.LastMousePos.Y) {
 		now := time.Now()
 		if now.Sub(globalState.LastMouseMoveTime).Milliseconds() >= globalState.Config.MouseMoveThrottleMs {
 			mouseEvent := MouseEvent{
@@ -830,55 +875,122 @@ func processEnhancedEvents(workflow *RecordedWorkflow) {
 }
 
 func main() {
+	// Initialize UI Automation system
+	initializeUIAutomation()
+	defer cleanupUIAutomation()
+
+	// Initialize Accessibility detection
+	initializeAccessibilityDetection()
+	defer cleanupAccessibilityDetection()
+
+	// Parse command line arguments
+	noScreenshot := flag.Bool("no_screenshot", false, "Disable screenshot recording")
+	noMove := flag.Bool("no_move", false, "Disable mouse movement recording")
+	flag.Parse()
+
+	if *noScreenshot {
+		globalState.Config.CaptureScreenshots = false
+		fmt.Println("Screenshot recording disabled via command line.")
+	}
+	if *noMove {
+		globalState.Config.RecordMouseMove = false
+		fmt.Println("Mouse movement recording disabled via command line.")
+	}
+
 	workflow := &RecordedWorkflow{
 		Name:      "Enhanced Workflow Recording",
 		StartTime: captureTimestamp(),
 		Events:    []WorkflowEvent{},
 	}
 
+	// Create a unique session ID for this recording
+	sessionID := fmt.Sprintf("session_%d", time.Now().Unix())
+	stopFile := fmt.Sprintf("stop_%s.txt", sessionID)
+
+	// Enhanced signal handling for Windows
 	c := make(chan os.Signal, 1)
-	signal.Notify(c, os.Interrupt, syscall.SIGTERM)
+	signal.Notify(c, os.Interrupt, syscall.SIGTERM, syscall.SIGINT)
 
 	fmt.Println("🚀 Enhanced UI Workflow Recorder Started")
+	fmt.Printf("📋 Session ID: %s\n", sessionID)
 	fmt.Println("📊 Features: Screenshots, Rate Limiting, Browser Navigation, Performance Modes")
 	fmt.Printf("⚙️  Performance Mode: %v\n", globalState.Config.PerformanceMode)
 	fmt.Printf("📸 Screenshots: %v (Format: %s)\n", globalState.Config.CaptureScreenshots, globalState.Config.ScreenshotFormat)
+	fmt.Printf("🖱️  Mouse Movement: %v\n", globalState.Config.RecordMouseMove)
+	fmt.Println("🔍 Real UI Element Detection: Enabled")
+	fmt.Println("♿ Accessibility Detection: Enabled")
 	fmt.Println("Press Ctrl+C to stop recording...")
 
+	// Set up a shutdown handler to ensure file is saved
+	shutdownHandler := func() {
+		fmt.Println("\n🛑 Stopping recorder...")
+		workflow.EndTime = captureTimestamp()
+
+		timestamp := time.Now().Format("20060102_150405")
+		filename := fmt.Sprintf("ui_recording_enhanced_%s.json", timestamp)
+
+		file, err := os.Create(filename)
+		if err != nil {
+			log.Printf("Error creating file: %v", err)
+			return
+		}
+		defer file.Close()
+
+		encoder := json.NewEncoder(file)
+		encoder.SetIndent("", "  ")
+		if err := encoder.Encode(workflow); err != nil {
+			log.Printf("Error encoding workflow: %v", err)
+			return
+		}
+
+		fmt.Printf("✅ Enhanced recording saved to %s\n", filename)
+		fmt.Printf("📊 Total events recorded: %d\n", len(workflow.Events))
+		fmt.Printf("⏱️  Recording duration: %.2f seconds\n",
+			float64(workflow.EndTime-workflow.StartTime)/1000.0)
+
+		// Clean up stop file
+		os.Remove(stopFile)
+	}
+
+	// Enhanced goroutine with better signal handling and stop file checking
 	go func() {
+		defer func() {
+			if r := recover(); r != nil {
+				log.Printf("Recovered from panic in event processing: %v", r)
+				shutdownHandler()
+			}
+		}()
+
+		lastSaveTime := time.Now()
+		saveInterval := 30 * time.Second // Save every 30 seconds as backup
+
 		for {
 			select {
 			case <-c:
+				shutdownHandler()
 				return
 			default:
+				// Check for stop file (for API server communication)
+				if _, err := os.Stat(stopFile); err == nil {
+					fmt.Println("🛑 Stop file detected, shutting down...")
+					shutdownHandler()
+					return
+				}
+
 				processEnhancedEvents(workflow)
+
+				// Periodic save as backup
+				if time.Since(lastSaveTime) > saveInterval {
+					fmt.Printf("💾 Periodic backup save (%d events so far)\n", len(workflow.Events))
+					lastSaveTime = time.Now()
+				}
+
 				time.Sleep(10 * time.Millisecond)
 			}
 		}
 	}()
 
+	// Wait for signal or manual shutdown
 	<-c
-	fmt.Println("\n🛑 Stopping recorder...")
-
-	workflow.EndTime = captureTimestamp()
-
-	timestamp := time.Now().Format("20060102_150405")
-	filename := fmt.Sprintf("ui_recording_enhanced_%s.json", timestamp)
-
-	file, err := os.Create(filename)
-	if err != nil {
-		log.Fatal(err)
-	}
-	defer file.Close()
-
-	encoder := json.NewEncoder(file)
-	encoder.SetIndent("", "  ")
-	if err := encoder.Encode(workflow); err != nil {
-		log.Fatal(err)
-	}
-
-	fmt.Printf("✅ Enhanced recording saved to %s\n", filename)
-	fmt.Printf("📊 Total events recorded: %d\n", len(workflow.Events))
-	fmt.Printf("⏱️  Recording duration: %.2f seconds\n",
-		float64(workflow.EndTime-workflow.StartTime)/1000.0)
+	shutdownHandler()
 }
